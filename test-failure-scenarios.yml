@@ -1,0 +1,414 @@
+---
+## dual-isp-ha/ansible/playbooks/test-failure-scenarios.yml
+## Ansible playbook to test all HA failure scenarios
+## Usage: ansible-playbook -i inventory.yml playbooks/test-failure-scenarios.yml --tags <scenario>
+##
+## Scenarios:
+##   isp_failover        - Kill one ISP interface, verify routing continues
+##   switch_failover     - Bring down one NIC (bond failover test)
+##   server_failover     - Stop keepalived on master, verify VIP moves
+##   radius_failover     - Stop RADIUS on primary, verify auth still works
+##   ldap_failover       - Stop LDAP on primary, verify auth still works
+##   conntrack_sync      - Verify session state replication
+##   bw_priority         - Verify management VLAN gets priority bandwidth
+##   full_recovery       - Restore all services and verify full operation
+
+- name: ── Scenario: ISP Failover ──────────────────────────
+  hosts: server1
+  become: yes
+  tags: [isp_failover]
+  tasks:
+    - name: Record routes before test
+      command: ip route show
+      register: routes_before
+      changed_when: false
+
+    - name: Take eth_isp1 down (simulate ISP1 failure)
+      command: ip link set eth_isp1 down
+      register: isp_down
+
+    - name: Wait for probe script to detect failure
+      pause:
+        seconds: 20
+        prompt: "Waiting 20s for isp-monitor to detect ISP1 failure..."
+
+    - name: Check ISP1 route has been removed
+      command: ip route show table 101
+      register: routes_after
+      changed_when: false
+
+    - name: Verify default route still exists (ECMP or single ISP)
+      command: ip route show default
+      register: default_route
+      changed_when: false
+      failed_when: default_route.stdout == ''
+
+    - name: Test internet connectivity via remaining ISPs
+      command: ping -c 3 -W 5 8.8.8.8
+      register: ping_test
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Restore ISP1 interface
+      command: ip link set eth_isp1 up
+
+    - name: Wait for ISP1 recovery
+      pause:
+        seconds: 30
+        prompt: "Waiting 30s for isp-monitor to detect ISP1 recovery..."
+
+    - name: Verify ISP1 route restored
+      command: ip route show table 101
+      register: routes_restored
+      changed_when: false
+
+    - name: ISP failover test result
+      debug:
+        msg: |
+          ISP FAILOVER TEST RESULT
+          ─────────────────────────
+          ISP1 brought down : {{ 'OK' if isp_down.rc == 0 else 'FAILED' }}
+          Default route survives: {{ 'OK' if default_route.stdout != '' else 'FAILED' }}
+          Internet reachable : {{ 'OK' if ping_test.rc == 0 else 'FAILED (expected if all ISPs down)' }}
+          ISP1 route restored: {{ 'OK' if routes_restored.stdout != '' else 'FAILED' }}
+
+
+- name: ── Scenario: Bond NIC Failover ──────────────────────
+  hosts: gateways
+  become: yes
+  tags: [switch_failover]
+  tasks:
+    - name: Record active bond slave before test
+      command: cat /proc/net/bonding/bond0
+      register: bond_before
+      changed_when: false
+
+    - name: Force bond to secondary slave (simulate switch/NIC failure)
+      command: ip link set eth0 down
+      ignore_errors: yes
+
+    - name: Wait for bond failover
+      pause:
+        seconds: 3
+        prompt: "Waiting 3s for bond active-backup failover..."
+
+    - name: Check bond active slave has switched
+      command: cat /proc/net/bonding/bond0
+      register: bond_after
+      changed_when: false
+
+    - name: Test connectivity after bond failover
+      command: ping -c 3 -W 5 {{ peer_sync_ip }}
+      register: ping_bond
+      changed_when: false
+
+    - name: Restore primary NIC
+      command: ip link set eth0 up
+
+    - name: Bond failover test result
+      debug:
+        msg: |
+          BOND NIC FAILOVER TEST RESULT
+          ───────────────────────────────
+          Bond before: {{ bond_before.stdout | regex_search('Active Slave: .*') }}
+          Bond after : {{ bond_after.stdout | regex_search('Active Slave: .*') }}
+          Connectivity: {{ 'OK' if ping_bond.rc == 0 else 'FAILED' }}
+
+
+- name: ── Scenario: Server (VRRP) Failover ─────────────────
+  hosts: server1
+  become: yes
+  tags: [server_failover]
+  vars:
+    test_host_external: "8.8.8.8"
+  tasks:
+    - name: Verify server1 currently holds VIP
+      command: ip addr show | grep {{ vip }}
+      register: vip_on_s1
+      changed_when: false
+      failed_when: vip_on_s1.rc != 0
+
+    - name: Note current conntrack session count
+      command: conntrack -L 2>/dev/null | wc -l
+      register: ct_before
+      changed_when: false
+
+    - name: Stop keepalived on server1 (simulate crash)
+      systemd:
+        name: keepalived
+        state: stopped
+
+    - name: Wait for VRRP failover to server2
+      pause:
+        seconds: 5
+        prompt: "Waiting 5s for VIP to move to server2..."
+
+
+- name: ── Scenario: Server Failover (continued on server2) ──
+  hosts: server2
+  become: yes
+  tags: [server_failover]
+  tasks:
+    - name: Verify server2 now holds VIP
+      command: ip addr show | grep {{ vip }}
+      register: vip_on_s2
+      changed_when: false
+      failed_when: vip_on_s2.rc != 0
+
+    - name: Verify conntrack sessions restored on server2
+      command: conntrack -L 2>/dev/null | wc -l
+      register: ct_after
+      changed_when: false
+
+    - name: Test internet via VIP (from a client perspective)
+      command: ping -c 5 -W 5 -I {{ vip }} 8.8.8.8
+      register: ping_via_vip
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Server failover test result
+      debug:
+        msg: |
+          SERVER FAILOVER TEST RESULT
+          ─────────────────────────────
+          VIP moved to server2   : {{ 'OK' if vip_on_s2.rc == 0 else 'FAILED' }}
+          Conntrack sessions     : {{ ct_after.stdout }}
+          Internet via VIP       : {{ 'OK' if ping_via_vip.rc == 0 else 'FAILED' }}
+
+
+- name: ── Scenario: Server Failover — Restore server1 ───────
+  hosts: server1
+  become: yes
+  tags: [server_failover]
+  tasks:
+    - name: Restart keepalived on server1 (restore)
+      systemd:
+        name: keepalived
+        state: started
+
+    - name: Wait for VRRP to settle (nopreempt — server2 keeps VIP)
+      pause:
+        seconds: 5
+
+    - name: Confirm server1 is BACKUP (nopreempt)
+      command: ip addr show | grep {{ vip }}
+      register: vip_check
+      changed_when: false
+      failed_when: vip_check.rc == 0   # VIP should NOT be on server1 now (nopreempt)
+
+    - name: Restoration result
+      debug:
+        msg: "Server1 restarted as BACKUP — VIP remains on server2 (nopreempt). OK."
+
+
+- name: ── Scenario: RADIUS Primary Failure ─────────────────
+  hosts: server1
+  become: yes
+  tags: [radius_failover]
+  tasks:
+    - name: Stop FreeRADIUS on server1
+      systemd:
+        name: freeradius
+        state: stopped
+
+    - name: Wait for AP retry timer
+      pause:
+        seconds: 8
+        prompt: "Waiting 8s for AP to failover to server2 RADIUS..."
+
+    - name: Test RADIUS auth via server2 (simulated AP request)
+      command: >
+        radtest -x testuser testpass {{ hostvars['server2']['lan_ip'] }} 0 {{ radius_secret }}
+      delegate_to: server2
+      register: radius_test
+      changed_when: false
+
+    - name: Restart RADIUS on server1
+      systemd:
+        name: freeradius
+        state: started
+
+    - name: RADIUS failover test result
+      debug:
+        msg: |
+          RADIUS FAILOVER TEST RESULT
+          ─────────────────────────────
+          Server2 RADIUS auth: {{ 'Access-Accept' in radius_test.stdout | ternary('OK','FAILED') }}
+          Server1 restarted  : OK
+
+
+- name: ── Scenario: LDAP Primary Failure ───────────────────
+  hosts: server1
+  become: yes
+  tags: [ldap_failover]
+  tasks:
+    - name: Stop 389ds on server1
+      systemd:
+        name: dirsrv@localhost
+        state: stopped
+
+    - name: Test RADIUS auth (will use server2 LDAP)
+      command: >
+        radtest testuser testpass 127.0.0.1 0 {{ radius_secret }}
+      register: radius_with_ldap_down
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Test direct LDAP query on server2
+      command: >
+        ldapsearch -H ldap://{{ hostvars['server2']['lan_ip'] }}
+        -D "{{ ldap_radius_dn }}" -w "{{ ldap_radius_pass }}"
+        -b "{{ ldap_base_dn }}" "(objectClass=groupOfNames)" cn
+      delegate_to: server2
+      register: ldap_s2_test
+      changed_when: false
+
+    - name: Restart 389ds on server1
+      systemd:
+        name: dirsrv@localhost
+        state: started
+
+    - name: Wait for replication to resync
+      pause:
+        seconds: 15
+
+    - name: Verify replication is in sync after restart
+      command: dsconf localhost replication status --suffix "{{ ldap_base_dn }}"
+      register: repl_status
+      changed_when: false
+
+    - name: LDAP failover test result
+      debug:
+        msg: |
+          LDAP FAILOVER TEST RESULT
+          ───────────────────────────
+          Server2 LDAP search : {{ 'OK' if ldap_s2_test.rc == 0 else 'FAILED' }}
+          RADIUS auth (s2 LDAP): {{ 'Access-Accept' in (radius_with_ldap_down.stdout | default('')) | ternary('OK','check manually') }}
+          Replication resync  : {{ 'OK' if 'In Synchronization' in repl_status.stdout else 'check output' }}
+
+
+- name: ── Scenario: Conntrack Session Sync ─────────────────
+  hosts: server1
+  become: yes
+  tags: [conntrack_sync]
+  tasks:
+    - name: Check conntrackd is running
+      systemd:
+        name: conntrackd
+        state: started
+      register: ct_svc
+
+    - name: Get session count on server1
+      command: conntrack -L 2>/dev/null | wc -l
+      register: ct_s1
+      changed_when: false
+
+    - name: Get session count on server2
+      command: conntrack -L 2>/dev/null | wc -l
+      delegate_to: server2
+      register: ct_s2
+      changed_when: false
+
+    - name: Get conntrackd sync stats on server1
+      command: conntrackd -C /etc/conntrackd/conntrackd.conf -s
+      register: ct_stats
+      changed_when: false
+
+    - name: Conntrack sync test result
+      debug:
+        msg: |
+          CONNTRACK SYNC TEST RESULT
+          ────────────────────────────
+          Server1 sessions : {{ ct_s1.stdout }}
+          Server2 sessions : {{ ct_s2.stdout }}
+          Sessions in sync : {{ 'YES (within 5%)' if ((ct_s1.stdout | int - ct_s2.stdout | int) | abs) < (ct_s1.stdout | int * 0.05 + 1) else 'CHECK — large delta' }}
+          Conntrackd stats :
+          {{ ct_stats.stdout | indent(2) }}
+
+
+- name: ── Scenario: Bandwidth Priority (QoS) ───────────────
+  hosts: server1
+  become: yes
+  tags: [bw_priority]
+  tasks:
+    - name: Get OVS queue config
+      command: ovs-vsctl list queue
+      register: ovs_q
+      changed_when: false
+
+    - name: Check mgmt-bw-monitor is running
+      systemd:
+        name: mgmt-bw-monitor
+        state: started
+      register: bw_mon
+
+    - name: Simulate management traffic (tag a test flow to VLAN 10)
+      command: >
+        ovs-ofctl add-flow {{ ovs_bridge }}
+        "priority=200,dl_vlan=10,dl_src=00:11:22:33:44:55,actions=set_queue:0,normal"
+      ignore_errors: yes
+
+    - name: Verify management queue has min-rate set
+      command: >
+        ovs-vsctl list queue | grep -A5 "priority.*=.*1"
+      register: mgmt_queue
+      changed_when: false
+
+    - name: QoS test result
+      debug:
+        msg: |
+          BANDWIDTH PRIORITY TEST RESULT
+          ──────────────────────────────────────
+          mgmt-bw-monitor service: {{ bw_mon.status.ActiveState }}
+          Management queue config :
+          {{ mgmt_queue.stdout | indent(2) }}
+          OVS Flows:
+          {{ lookup('pipe', 'ovs-ofctl dump-flows ' + ovs_bridge) | indent(2) }}
+
+
+- name: ── Scenario: Full Recovery (restore all) ─────────────
+  hosts: gateways
+  become: yes
+  tags: [full_recovery]
+  tasks:
+    - name: Ensure all services are running
+      systemd:
+        name: "{{ item }}"
+        state: started
+        enabled: yes
+      loop:
+        - freeradius
+        - keepalived
+        - conntrackd
+        - openvswitch-switch
+        - hostapd
+        - dirsrv@localhost
+        - isp-monitor
+        - mgmt-bw-monitor
+        - ovs-qos-setup
+
+    - name: Re-run OVS QoS setup
+      command: /usr/local/sbin/ovs-qos-setup.sh
+      changed_when: false
+
+    - name: Verify LDAP replication
+      command: dsconf localhost replication status --suffix "{{ ldap_base_dn }}"
+      register: repl_final
+      changed_when: false
+
+    - name: Final RADIUS test
+      command: radtest testuser testpass 127.0.0.1 0 {{ radius_secret }}
+      register: radius_final
+      changed_when: false
+      ignore_errors: yes
+
+    - name: Full recovery test result
+      debug:
+        msg: |
+          FULL RECOVERY STATUS: {{ inventory_hostname }}
+          ══════════════════════════════════════
+          All services : started
+          LDAP replication:
+          {{ repl_final.stdout | indent(2) }}
+          RADIUS test : {{ 'PASS' if radius_final.rc == 0 else 'FAIL' }}
+          ══════════════════════════════════════

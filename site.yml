@@ -1,0 +1,95 @@
+---
+## dual-isp-ha/ansible/site.yml
+## Master playbook — deploy complete dual-ISP HA gateway stack
+## Usage: ansible-playbook -i inventory.yml site.yml
+
+- name: Deploy Dual-ISP HA Gateway — Full Stack
+  hosts: gateways
+  become: yes
+  serial: 1           # Deploy one server at a time to keep VIP alive
+  max_fail_percentage: 0
+
+  pre_tasks:
+    - name: Confirm deployment
+      pause:
+        prompt: |
+          About to deploy to {{ inventory_hostname }} ({{ ansible_host }}).
+          VRRP role: {{ vrrp_state }}  Priority: {{ vrrp_priority }}
+          Press ENTER to continue or Ctrl-C to abort.
+      when: not (ansible_check_mode | default(false))
+
+    - name: Record deployment start time
+      set_fact:
+        deploy_start: "{{ ansible_date_time.iso8601 }}"
+
+  roles:
+    - role: common
+      tags: [common, base]
+
+    - role: ldap
+      tags: [ldap, auth]
+
+    - role: freeradius
+      tags: [radius, auth]
+
+    - role: keepalived
+      tags: [keepalived, ha]
+
+    - role: conntrackd
+      tags: [conntrackd, ha]
+
+    - role: ovs-qos
+      tags: [ovs, qos]
+
+    - role: wifi
+      tags: [wifi, ap]
+
+  post_tasks:
+    - name: Verify FreeRADIUS is running
+      systemd:
+        name: freeradius
+        state: started
+      register: radius_status
+      failed_when: radius_status.status.ActiveState != 'active'
+
+    - name: Verify keepalived is running
+      systemd:
+        name: keepalived
+        state: started
+      register: kp_status
+      failed_when: kp_status.status.ActiveState != 'active'
+
+    - name: Verify conntrackd is running
+      systemd:
+        name: conntrackd
+        state: started
+      register: ct_status
+      failed_when: ct_status.status.ActiveState != 'active'
+
+    - name: Verify OVS bridge exists
+      command: ovs-vsctl br-exists {{ ovs_bridge }}
+      register: ovs_check
+      changed_when: false
+
+    - name: Test RADIUS auth (local loopback)
+      command: >
+        radtest testuser testpass 127.0.0.1 0 {{ radius_secret }}
+      register: radius_test
+      changed_when: false
+      failed_when: "'Access-Accept' not in radius_test.stdout and 'Access-Reject' not in radius_test.stdout"
+      ignore_errors: yes
+
+    - name: Show post-deploy summary
+      debug:
+        msg: |
+          ═══════════════════════════════════════════════
+          Deploy complete: {{ inventory_hostname }}
+          Started:  {{ deploy_start }}
+          Finished: {{ ansible_date_time.iso8601 }}
+          ───────────────────────────────────────────────
+          FreeRADIUS : {{ radius_status.status.ActiveState }}
+          keepalived : {{ kp_status.status.ActiveState }}
+          conntrackd : {{ ct_status.status.ActiveState }}
+          OVS bridge : {{ 'present' if ovs_check.rc == 0 else 'MISSING' }}
+          RADIUS test: {{ 'OK' if radius_test.rc == 0 else 'FAILED (check manually)' }}
+          ═══════════════════════════════════════════════

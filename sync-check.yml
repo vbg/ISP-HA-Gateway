@@ -1,0 +1,97 @@
+---
+## dual-isp-ha/ansible/playbooks/sync-check.yml
+## Verify both servers are in sync — run after any config change
+## Usage: ansible-playbook -i inventory.yml playbooks/sync-check.yml
+
+- name: Sync Check — Verify Both Servers Match
+  hosts: gateways
+  become: yes
+  gather_facts: yes
+
+  tasks:
+    - name: Collect service states
+      systemd:
+        name: "{{ item }}"
+      loop:
+        - freeradius
+        - keepalived
+        - conntrackd
+        - openvswitch-switch
+        - hostapd
+        - dirsrv@localhost
+        - isp-monitor
+        - mgmt-bw-monitor
+        - ovs-qos-setup
+      register: service_states
+      check_mode: yes
+
+    - name: Collect VRRP state
+      command: ip addr show | grep {{ vip }}
+      register: vip_check
+      changed_when: false
+      failed_when: false
+
+    - name: Collect conntrackd stats
+      command: conntrackd -C /etc/conntrackd/conntrackd.conf -s
+      register: ct_stats
+      changed_when: false
+
+    - name: Collect LDAP replication status
+      command: dsconf localhost replication status --suffix "{{ ldap_base_dn }}"
+      register: ldap_repl
+      changed_when: false
+
+    - name: Collect OVS queue state
+      command: ovs-vsctl list queue
+      register: ovs_queues
+      changed_when: false
+
+    - name: Count active conntrack sessions
+      command: conntrack -L 2>/dev/null | wc -l
+      register: ct_count
+      changed_when: false
+
+    - name: Show sync summary
+      debug:
+        msg: |
+          ┌─────────────────────────────────────────────┐
+          │  SYNC STATUS: {{ inventory_hostname | upper | center(30) }}  │
+          ├─────────────────────────────────────────────┤
+          │ VRRP VIP present : {{ 'YES (MASTER)' if vip_check.rc == 0 else 'no (BACKUP)' }}
+          │ conntrack sessions: {{ ct_count.stdout }}
+          │ LDAP replication  :
+          {{ ldap_repl.stdout | indent(2) }}
+          └─────────────────────────────────────────────┘
+
+    - name: Collect config checksums
+      stat:
+        path: "{{ item }}"
+        get_checksum: yes
+        checksum_algorithm: sha256
+      loop:
+        - /etc/freeradius/3.0/sites-available/default
+        - /etc/freeradius/3.0/mods-available/ldap
+        - /etc/freeradius/3.0/clients.conf
+        - /etc/keepalived/keepalived.conf
+        - /etc/conntrackd/conntrackd.conf
+        - /etc/hostapd/hostapd.conf
+        - /usr/local/sbin/isp-monitor.sh
+        - /usr/local/sbin/ovs-qos-setup.sh
+        - /usr/local/sbin/mgmt-bw-monitor.sh
+      register: cfg_checksums
+
+    - name: Store checksums for comparison
+      set_fact:
+        my_checksums: "{{ dict(cfg_checksums.results | map(attribute='item') | zip(cfg_checksums.results | map(attribute='stat.checksum'))) }}"
+
+- name: Compare checksums across servers
+  hosts: localhost
+  gather_facts: no
+  tasks:
+    - name: Compare config files between server1 and server2
+      debug:
+        msg: |
+          Config file comparison:
+          {% for path in hostvars['server1']['my_checksums'].keys() %}
+          {{ '✓' if hostvars['server1']['my_checksums'][path] == hostvars['server2']['my_checksums'][path] else '✗ MISMATCH' }} {{ path }}
+          {% endfor %}

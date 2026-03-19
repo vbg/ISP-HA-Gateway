@@ -1,0 +1,29 @@
+---
+all:
+  vars:
+    ansible_user: root
+    ansible_ssh_private_key_file: ~/.ssh/id_ed25519
+    ansible_python_interpreter: /usr/bin/python3
+
+  children:
+    gateways:
+      hosts:
+        server1:
+          ansible_host: 10.0.0.1
+          vrrp_priority: 110
+          vrrp_state: MASTER
+          replica_id: 1
+          sync_ip: 10.0.0.1
+          peer_sync_ip: 10.0.0.2
+          wifi_ip: 192.168.1.10
+          lan_ip: 192.168.1.2
+
+        server2:
+          ansible_host: 10.0.0.2
+          vrrp_priority: 100
+          vrrp_state: BACKUP
+          replica_id: 2
+          sync_ip: 10.0.0.2
+          peer_sync_ip: 10.0.0.1
+          wifi_ip: 192.168.1.11
+          lan_ip: 192.168.1.3

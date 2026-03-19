@@ -1,0 +1,103 @@
+---
+# ── Network ────────────────────────────────────────────────
+vip: 192.168.1.1
+vip_cidr: 192.168.1.1/24
+lan_subnet: 192.168.1.0/24
+sync_subnet: 10.0.0.0/30
+vrrp_router_id: 51
+vrrp_auth_pass: "changeme-strong-pass"
+vrrp_interface: eth_sync
+
+# ── ISPs ───────────────────────────────────────────────────
+isps:
+  - id: 1
+    iface: eth_isp1
+    gateway: "{{ isp1_gw }}"
+    table: 101
+  - id: 2
+    iface: eth_isp2
+    gateway: "{{ isp2_gw }}"
+    table: 102
+  - id: 3
+    iface: eth_isp3
+    gateway: "{{ isp3_gw }}"
+    table: 103
+  - id: 4
+    iface: eth_isp4
+    gateway: "{{ isp4_gw }}"
+    table: 104
+  - id: 5
+    iface: eth_isp5
+    gateway: "{{ isp5_gw }}"
+    table: 105
+
+# ── LDAP ───────────────────────────────────────────────────
+ldap_base_dn: "dc=example,dc=com"
+ldap_admin_dn: "cn=Directory Manager"
+ldap_repl_dn: "cn=replication manager,cn=config"
+ldap_repl_pass: "repl-secret-change-me"
+ldap_radius_dn: "cn=radiusmgr,ou=service,dc=example,dc=com"
+ldap_radius_pass: "radius-ldap-secret"
+
+ldap_groups:
+  management:
+    vlan: 10
+    dn: "cn=management,ou=groups,dc=example,dc=com"
+  staff:
+    vlan: 20
+    dn: "cn=staff,ou=groups,dc=example,dc=com"
+  guest:
+    vlan: 30
+    dn: "cn=guest,ou=groups,dc=example,dc=com"
+
+# ── RADIUS ─────────────────────────────────────────────────
+radius_secret: "radius-shared-secret"
+radius_port_auth: 1812
+radius_port_acct: 1813
+
+# ── WiFi ───────────────────────────────────────────────────
+wifi_ssid: "CorpNet"
+wifi_iface: wlan0
+wifi_trunk_iface: eth_wifi
+
+# ── OVS QoS ────────────────────────────────────────────────
+ovs_bridge: br-wan
+ovs_uplink: eth0
+total_bw_mbps: 100
+
+qos_queues:
+  management:
+    id: 0
+    vlan: 10
+    min_mbps: 50
+    max_mbps: 100
+    priority: 1
+  staff:
+    id: 1
+    vlan: 20
+    min_mbps: 20
+    max_mbps: 80
+    max_mbps_clamped: 30
+    priority: 2
+  guest:
+    id: 2
+    vlan: 30
+    min_mbps: 5
+    max_mbps: 20
+    priority: 3
+
+# ── Conntrackd ─────────────────────────────────────────────
+conntrackd_port: 3780
+conntrackd_iface: eth_sync
+conntrackd_resend_queue: 131072
+conntrackd_window: 300
+conntrackd_hash_size: 32768
+conntrackd_hash_limit: 131072
+
+# ── Syslog / Monitoring ────────────────────────────────────
+syslog_server: 192.168.1.50
+syslog_port: 514
+syslog_protocol: udp
+opensearch_host: 192.168.1.50
+opensearch_port: 9200
+prometheus_pushgw: 192.168.1.50:9091
